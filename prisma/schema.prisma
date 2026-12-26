@@ -1,0 +1,347 @@
+// Schema cơ sở dữ liệu PostgreSQL (Neon) cho nền tảng SmartCourt AI
+// Hợp nhất 5 bảng cốt lõi (User, Court, Booking, MatchRequest, MatchParticipant)
+// + 3 bảng POS Dịch vụ, Hóa đơn & Đánh giá từ QuanLySanCauLong_65130700 (ServiceItem, BookingServiceItem, Review)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Vai trò người dùng trong hệ thống
+enum UserRole {
+  PLAYER
+  COURT_OWNER
+  ADMIN
+}
+
+/// Môn thể thao ưa thích trên hồ sơ người chơi
+enum PreferredSport {
+  BADMINTON
+  PICKLEBALL
+  BOTH
+}
+
+/// Loại môn thể thao của sân và kèo tuyển vãng lai
+enum SportType {
+  BADMINTON
+  PICKLEBALL
+}
+
+/// Trạng thái hoạt động của sân
+enum CourtStatus {
+  ACTIVE
+  MAINTENANCE
+}
+
+/// Hình thức đặt sân: đặt ngày lẻ hoặc đặt cố định hàng tuần
+enum BookingType {
+  SINGLE
+  RECURRING
+}
+
+/// Trạng thái lượt đặt sân: giữ chỗ chờ thanh toán/duyệt -> đã chốt -> hủy / hoàn thành
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+}
+
+/// Hình thức thanh toán khách hàng hoặc thu ngân lựa chọn khi đặt sân (chuẩn Alobo)
+enum PaymentMethod {
+  VIETQR_FULL
+  VIETQR_DEPOSIT_50
+  PAY_AT_COUNTER
+  CASH
+}
+
+/// Trạng thái thanh toán hóa đơn của lượt đặt sân (kế thừa từ quy trình VietQR & duyệt đơn)
+enum PaymentStatus {
+  UNPAID
+  PENDING_APPROVAL
+  DEPOSITED
+  PAID
+  REJECTED
+}
+
+/// Trạng thái kèo tuyển vãng lai
+enum MatchRequestStatus {
+  OPEN
+  MATCHED
+  CANCELLED
+  EXPIRED
+}
+
+/// Nhóm mặt hàng dịch vụ bán kèm tại quầy sân (POS)
+enum ServiceCategory {
+  SHUTTLECOCK
+  DRINK
+  RENTAL
+  OTHER
+}
+
+/// Loại thông báo gửi tới người dùng (Khách hàng / Chủ kèo)
+enum NotificationType {
+  BOOKING_APPROVED
+  BOOKING_REJECTED
+  BOOKING_CREATED
+  MATCH_JOINED
+  SYSTEM
+}
+
+/// Thực thể 1: Người dùng (Người chơi / Chủ sân / Quản trị)
+model User {
+  id                String         @id @default(uuid()) @db.Uuid
+  email             String         @unique @db.VarChar(255)
+  passwordHash      String         @map("password_hash") @db.Text
+  fullName          String         @map("full_name") @db.VarChar(120)
+  phone             String?        @db.VarChar(20)
+  role              UserRole       @default(PLAYER)
+  preferredSport    PreferredSport @default(BADMINTON) @map("preferred_sport")
+  /// Trình độ chuẩn hóa từ 1.0 (Mới chơi) đến 5.0 (Bán chuyên)
+  skillLevel        Decimal        @map("skill_level") @db.Decimal(2, 1)
+  preferredDistrict String?        @map("preferred_district") @db.VarChar(100)
+  /// Điểm uy tín từ 0 đến 100 (giảm khi hủy kèo sát giờ không lý do)
+  reliabilityScore  Int            @default(100) @map("reliability_score")
+  /// Chủ sân có thể tạm khóa tài khoản thường xuyên bom sân / hủy không báo trước
+  isBlocked         Boolean        @default(false) @map("is_blocked")
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt         DateTime       @updatedAt @map("updated_at") @db.Timestamptz()
+
+  ownedCourts       Court[]            @relation("CourtOwner")
+  bookings          Booking[]
+  approvedBookings  Booking[]          @relation("BookingApprover")
+  matchRequests     MatchRequest[]
+  matchParticipants MatchParticipant[]
+  reviews           Review[]
+  notifications     Notification[]
+
+  @@index([role, preferredDistrict])
+  @@map("users")
+}
+
+/// Thực thể 2: Sân thể thao (Cụm 8 sân: 4 Cầu lông + 4 Pickleball)
+model Court {
+  id           String      @id @default(uuid()) @db.Uuid
+  ownerId      String      @map("owner_id") @db.Uuid
+  name         String      @db.VarChar(150)
+  sportType    SportType   @map("sport_type")
+  address      String      @db.Text
+  district     String      @db.VarChar(100)
+  /// Đơn giá giờ thường (T2–T6 trước mốc giờ vàng, VNĐ/giờ)
+  pricePerHour        Int         @map("price_per_hour")
+  /// Đơn giá giờ vàng tối (T2–T6 từ mốc peakStartTime trở đi, VNĐ/giờ)
+  peakPricePerHour    Int?        @map("peak_price_per_hour")
+  /// Đơn giá cuối tuần (Thứ 7 & Chủ Nhật, VNĐ/giờ)
+  weekendPricePerHour Int?        @map("weekend_price_per_hour")
+  /// Mốc bắt đầu giờ vàng (định dạng "HH:mm", mặc định 17:00)
+  peakStartTime       String      @default("17:00") @map("peak_start_time") @db.VarChar(5)
+  /// Lưu định dạng "HH:mm" (24h, UTC+7) để tránh lệch múi giờ khi so sánh khung giờ
+  openTime            String      @map("open_time") @db.VarChar(5)
+  closeTime    String      @map("close_time") @db.VarChar(5)
+  isIndoor     Boolean     @default(true) @map("is_indoor")
+  status       CourtStatus @default(ACTIVE)
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz()
+
+  owner    User      @relation("CourtOwner", fields: [ownerId], references: [id], onDelete: Restrict)
+  bookings Booking[]
+  reviews  Review[]
+
+  @@index([sportType, district, status])
+  @@index([ownerId])
+  @@map("courts")
+}
+
+/// Thực thể 3: Lượt đặt sân (hỗ trợ SINGLE/RECURRING + gắn POS dịch vụ Cầu/Nước & thanh toán VietQR)
+model Booking {
+  id               String        @id @default(uuid()) @db.Uuid
+  courtId          String        @map("court_id") @db.Uuid
+  userId           String        @map("user_id") @db.Uuid
+  bookingType      BookingType   @default(SINGLE) @map("booking_type")
+  /// Dùng chung một recurringGroupId cho tất cả các buổi thuộc cùng 1 đơn đặt cố định nhiều tuần
+  recurringGroupId String?       @map("recurring_group_id") @db.Uuid
+  bookingDate      DateTime      @map("booking_date") @db.Date
+  /// Định dạng "HH:mm" (24h, bước nhảy 30 phút từ 05:00 đến 22:00)
+  startTime        String        @map("start_time") @db.VarChar(5)
+  endTime          String        @map("end_time") @db.VarChar(5)
+  /// Tiền thuê sân của buổi đặt (VNĐ)
+  totalPrice        Int           @map("total_price")
+  /// Tổng tiền dịch vụ phát sinh (Cầu, Nước, Thuê vợt...) gắn vào lượt sân này (VNĐ)
+  serviceTotal      Int           @default(0) @map("service_total")
+  /// Hình thức thanh toán: VietQR 100% / Cọc 50% VietQR / Thanh toán tại quầy / Tiền mặt quầy
+  paymentMethod     PaymentMethod @default(VIETQR_FULL) @map("payment_method")
+  /// Số tiền yêu cầu thanh toán/đặt cọc trước (VNĐ)
+  depositAmount     Int           @default(0) @map("deposit_amount")
+  /// Số tiền thực tế đã được Chủ sân xác nhận thu (VNĐ)
+  paidAmount        Int           @default(0) @map("paid_amount")
+  /// Trạng thái thanh toán hóa đơn: chưa thu / chờ duyệt QR / đã cọc / đã thanh toán / bị từ chối
+  paymentStatus     PaymentStatus @default(UNPAID) @map("payment_status")
+  /// Mã giao dịch hoặc ghi chú minh chứng chuyển khoản VietQR
+  paymentProofNote  String?       @map("payment_proof_note") @db.Text
+  /// Ảnh chụp biên lai chuyển khoản VietQR (Data URL ảnh nén) do khách tải lên để Chủ sân đối chiếu
+  paymentProofImage String?       @map("payment_proof_image") @db.Text
+  /// Thời điểm hết hạn giữ chỗ tạm thời (15 phút cho đơn khách chưa gửi minh chứng chuyển khoản)
+  holdExpiresAt     DateTime?     @map("hold_expires_at") @db.Timestamptz()
+  /// Chủ sân / Admin đã duyệt chốt đơn này
+  approvedById      String?       @map("approved_by_id") @db.Uuid
+  approvedAt        DateTime?     @map("approved_at") @db.Timestamptz()
+  /// Thời điểm khách check-in nhận sân thực tế tại quầy lễ tân
+  checkedInAt       DateTime?     @map("checked_in_at") @db.Timestamptz()
+  paidAt            DateTime?     @map("paid_at") @db.Timestamptz()
+  status            BookingStatus @default(CONFIRMED)
+  cancelReason      String?       @map("cancel_reason") @db.Text
+  cancelledAt       DateTime?     @map("cancelled_at") @db.Timestamptz()
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt         DateTime      @updatedAt @map("updated_at") @db.Timestamptz()
+
+  court        Court                @relation(fields: [courtId], references: [id], onDelete: Restrict)
+  user         User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  approvedBy   User?                @relation("BookingApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  matchRequest MatchRequest?
+  serviceItems BookingServiceItem[]
+  review       Review?
+
+  @@index([courtId, bookingDate, status])
+  @@index([userId, bookingDate])
+  @@index([recurringGroupId])
+  @@index([paymentStatus, bookingDate])
+  @@index([status, holdExpiresAt])
+  @@map("bookings")
+}
+
+/// Thực thể 4: Kèo tuyển vãng lai gắn trực tiếp vào 1 Booking cụ thể
+model MatchRequest {
+  id             String             @id @default(uuid()) @db.Uuid
+  creatorId      String             @map("creator_id") @db.Uuid
+  /// Mỗi kèo tuyển vãng lai luôn gắn trực tiếp với 1 lượt đặt sân đã xác nhận
+  bookingId      String             @unique @map("booking_id") @db.Uuid
+  sportType      SportType          @map("sport_type")
+  preferredDate  DateTime           @map("preferred_date") @db.Date
+  startTime      String             @map("start_time") @db.VarChar(5)
+  endTime        String             @map("end_time") @db.VarChar(5)
+  district       String             @db.VarChar(100)
+  currentPlayers Int                @default(1) @map("current_players")
+  maxPlayers     Int                @map("max_players")
+  feePerPlayer   Int                @map("fee_per_player")
+  levelMin       Decimal            @map("level_min") @db.Decimal(2, 1)
+  levelMax       Decimal            @map("level_max") @db.Decimal(2, 1)
+  note           String?            @db.Text
+  status         MatchRequestStatus @default(OPEN)
+  createdAt      DateTime           @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt      DateTime           @updatedAt @map("updated_at") @db.Timestamptz()
+
+  creator      User               @relation(fields: [creatorId], references: [id], onDelete: Restrict)
+  booking      Booking            @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  participants MatchParticipant[]
+
+  @@index([status, sportType, preferredDate, district])
+  @@index([creatorId])
+  @@map("match_requests")
+}
+
+/// Thực thể 5: Danh sách người chơi vãng lai đã đăng ký vào kèo (chống đăng ký trùng bằng unique)
+model MatchParticipant {
+  id             String   @id @default(uuid()) @db.Uuid
+  matchRequestId String   @map("match_request_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  joinedAt       DateTime @default(now()) @map("joined_at") @db.Timestamptz()
+
+  matchRequest MatchRequest @relation(fields: [matchRequestId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([matchRequestId, userId])
+  @@index([userId])
+  @@map("match_participants")
+}
+
+/// Thực thể 6: Danh mục Dịch vụ tại quầy sân (Ống cầu, Nước uống, Thuê vợt, Phụ kiện)
+model ServiceItem {
+  id            String          @id @default(uuid()) @db.Uuid
+  name          String          @unique @db.VarChar(120)
+  category      ServiceCategory
+  unit          String          @db.VarChar(30)
+  unitPrice     Int             @map("unit_price")
+  stockQuantity Int             @default(100) @map("stock_quantity")
+  isActive      Boolean         @default(true) @map("is_active")
+  createdAt     DateTime        @default(now()) @map("created_at") @db.Timestamptz()
+
+  bookingItems BookingServiceItem[]
+
+  @@index([category, isActive])
+  @@map("service_items")
+}
+
+/// Thực thể 7: Chi tiết Cầu / Nước / Thuê vợt được nhập trực tiếp vào một lượt đặt sân để tính Bill
+model BookingServiceItem {
+  id            String   @id @default(uuid()) @db.Uuid
+  bookingId     String   @map("booking_id") @db.Uuid
+  serviceItemId String   @map("service_item_id") @db.Uuid
+  quantity      Int
+  /// Đơn giá khóa tại thời điểm ghi nhận để không ảnh hưởng hóa đơn cũ nếu sau này đổi bảng giá
+  unitPrice     Int      @map("unit_price")
+  lineTotal     Int      @map("line_total")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz()
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz()
+
+  booking     Booking     @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  serviceItem ServiceItem @relation(fields: [serviceItemId], references: [id], onDelete: Restrict)
+
+  @@unique([bookingId, serviceItemId])
+  @@index([bookingId])
+  @@map("booking_service_items")
+}
+
+/// Thực thể 8: Đánh giá 5 sao của khách hàng sau khi đặt sân (1 lượt đặt chỉ đánh giá 1 lần chống spam)
+model Review {
+  id        String   @id @default(uuid()) @db.Uuid
+  bookingId String   @unique @map("booking_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  courtId   String   @map("court_id") @db.Uuid
+  rating    Int
+  comment   String   @db.Text
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz()
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  court   Court   @relation(fields: [courtId], references: [id], onDelete: Restrict)
+
+  @@index([courtId, createdAt])
+  @@map("reviews")
+}
+
+/// Thực thể 9: Thông báo theo thời gian thực gửi tới người dùng (duyệt đơn QR, từ chối, có vãng lai mới)
+model Notification {
+  id        String           @id @default(uuid()) @db.Uuid
+  userId    String           @map("user_id") @db.Uuid
+  type      NotificationType @default(SYSTEM)
+  title     String           @db.VarChar(180)
+  message   String           @db.Text
+  linkUrl   String?          @map("link_url") @db.VarChar(255)
+  isRead    Boolean          @default(false) @map("is_read")
+  createdAt DateTime         @default(now()) @map("created_at") @db.Timestamptz()
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+  @@map("notifications")
+}
+
+/// Thực thể 10: Cài đặt Cụm sân & Tài khoản VietQR động (do Chủ sân cấu hình trực tiếp trong /admin)
+model ClubSetting {
+  id                    String   @id @default("default") @db.VarChar(32)
+  clubName              String   @default("SmartCourt Arena") @map("club_name") @db.VarChar(150)
+  clubAddress           String   @default("128 Nguyễn Văn Cừ, TP. Nha Trang, Khánh Hòa") @map("club_address") @db.Text
+  hotline               String   @default("0969 926 777") @db.VarChar(30)
+  bankCode              String   @default("MB") @map("bank_code") @db.VarChar(20)
+  bankName              String   @default("MB Bank (Quân Đội)") @map("bank_name") @db.VarChar(100)
+  bankAccountNumber     String   @default("0969926777") @map("bank_account_number") @db.VarChar(40)
+  bankAccountName       String   @default("SMARTCOURT KHANH VIET") @map("bank_account_name") @db.VarChar(120)
+  holdMinutes           Int      @default(15) @map("hold_minutes")
+  defaultDepositPercent Int      @default(50) @map("default_deposit_percent")
+  updatedAt             DateTime @updatedAt @map("updated_at") @db.Timestamptz()
+
+  @@map("club_settings")
+}
